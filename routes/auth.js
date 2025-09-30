@@ -1,8 +1,7 @@
-// routes/auth.js
-import express from "express";
-import jwt from "jsonwebtoken";
-import bcrypt from "bcryptjs";
-import dotenv from "dotenv";
+const express = require("express");
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
+const dotenv = require("dotenv");
 
 dotenv.config();
 
@@ -41,4 +40,4 @@ function authenticateToken(req, res, next) {
   });
 }
 
-export { router, authenticateToken };
+module.exports = { router, authenticateToken };

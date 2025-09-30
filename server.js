@@ -1,11 +1,11 @@
-import express from "express";
-import axios from "axios";
-import dotenv from "dotenv";
-import cors from "cors";
-import bodyParser from "body-parser";
-import nodemailer from "nodemailer"; // <-- added
+const express = require("express");
+const axios = require("axios");
+const dotenv = require("dotenv");
+const cors = require("cors");
+const bodyParser = require("body-parser");
+const nodemailer = require("nodemailer"); // <-- added
 
-import { router as authRoutes } from "./routes/auth.js";
+const { router: authRoutes } = require("./routes/auth.js");
 
 dotenv.config();
 
@@ -87,8 +87,8 @@ const getSessionToken = async () => {
       }
     );
 
-    sessionToken = await response.data.data.token.token;
-    tokenExpiry = await response.data.data.token.expiresAt;
+    sessionToken = response.data.data.token.token;
+    tokenExpiry = response.data.data.token.expiresAt;
     console.log("Session token acquired.");
   } catch (error) {
     console.error("Error fetching session token:", error.message);
