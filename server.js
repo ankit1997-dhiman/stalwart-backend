@@ -1,224 +1,208 @@
+require("dotenv").config();
 const express = require("express");
 const axios = require("axios");
-const dotenv = require("dotenv");
 const cors = require("cors");
 const bodyParser = require("body-parser");
-const nodemailer = require("nodemailer"); // <-- added
-
+const nodemailer = require("nodemailer");
 const { router: authRoutes } = require("./routes/auth.js");
 
-dotenv.config();
-
+// ==========================
+// APP SETUP
+// ==========================
 const app = express();
-
 app.use(cors());
 app.use(bodyParser.json());
 
-let sessionToken = null;
-let tokenExpiry = null;
+// ==========================
+// UTILITIES
+// ==========================
+const now = () => Math.floor(Date.now() / 1000);
 
-const sendEmail = async ({ to, subject, body }) => {
-  try {
-    // Setup transporter (use your own SMTP provider or Gmail)
-    let transporter = nodemailer.createTransport({
-      service: "gmail", // or "hotmail", "yahoo", etc.
-      auth: {
-        user: process.env.EMAIL_USER, // your email
-        pass: process.env.EMAIL_PASS, // app password (not normal password)
-      },
-    });
-
-    // Send email
-    let info = await transporter.sendMail({
-      from: `"Stalwart RealEstate" <${process.env.EMAIL_USER}>`,
-      to,
-      subject,
-      html: body, // HTML content
-    });
-
-    return info;
-  } catch (error) {
-    console.error("Error sending email:", error.message);
-    throw error;
-  }
+// Centralized error handler
+const handleError = (res, message, error, status = 500) => {
+  console.error(`${message}:`, error.message || error);
+  res.status(status).json({ success: false, message, error: error.message });
 };
 
-// ---------------------------
-// 🔹 EMAIL SEND ENDPOINT
-// ---------------------------
+// ==========================
+// EMAIL SERVICE
+// ==========================
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+});
+
+const sendEmail = async ({ to, subject, body }) =>
+  transporter.sendMail({
+    from: `"Stalwart RealEstate" <${process.env.EMAIL_USER}>`,
+    to,
+    subject,
+    html: body,
+  });
+
 app.post("/api/send-email", async (req, res) => {
   try {
-    const formData = req.body; // all fields (dynamic)
+    const formData = req.body;
 
-    // Build email body dynamically
-    let emailBody = "<h2>New Form Submission</h2><ul>";
-    for (const [key, value] of Object.entries(formData)) {
-      emailBody += `<li><b style="text-transform: capitalize;">${key}:</b> ${
-        value || "N/A"
-      }</li>`;
-    }
-    emailBody += "</ul>";
+    const emailBody = `
+      <h2>Enquiry For ${formData?.enquiry_for}</h2>
+      <ul>
+        ${Object.entries(formData)
+          .map(
+            ([key, value]) =>
+              `<li><b style="text-transform: capitalize;">${key}:</b> ${
+                value || "N/A"
+              }</li>`
+          )
+          .join("")}
+      </ul>
+    `;
 
     const result = await sendEmail({
       to: process.env.RECEIVER_EMAIL,
-      subject: `New Form Submission from ${formData.fullName || "Unknown"}`,
+      subject: `Enquiry For ${
+        formData?.enquiry_for ? formData?.enquiry_for : "New Form "
+      }`,
       body: emailBody,
     });
 
     res.status(200).json({ success: true, result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    handleError(res, "Error sending email", error);
   }
 });
 
-// ---------------------------
-// Eagle API Token Management
-// ---------------------------
-const getSessionToken = async () => {
-  try {
-    const response = await axios.post(
-      `https://www.eagleagent.com.au/api/v3/token`,
-      {},
-      {
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${process.env.EAGLE_CLIENT_ID}:${process.env.EAGLE_CLIENT_SECRET}`,
-        },
-      }
-    );
+// ==========================
+// EAGLE API TOKEN HANDLER
+// ==========================
+let eagleToken = { value: null, expiry: null };
 
-    sessionToken = response.data.data.token.token;
-    tokenExpiry = response.data.data.token.expiresAt;
-    console.log("Session token acquired.");
-  } catch (error) {
-    console.error("Error fetching session token:", error.message);
-  }
+const getEagleToken = async () => {
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${process.env.EAGLE_CLIENT_ID}:${process.env.EAGLE_CLIENT_SECRET}`,
+  };
+
+  const { data } = await axios.post(
+    "https://www.eagleagent.com.au/api/v3/token",
+    {},
+    { headers }
+  );
+
+  eagleToken.value = data.data.token.token;
+  eagleToken.expiry = data.data.token.expiresAt;
+  console.log("✅ Eagle token refreshed.");
 };
 
-const tokenMiddleware = async (req, res, next) => {
-  const currentTime = Math.floor(Date.now() / 1000);
-
-  if (!sessionToken || (tokenExpiry && currentTime >= tokenExpiry)) {
-    console.log("Token expired or missing, fetching a new one...");
-    await getSessionToken();
+const withEagleToken = async (req, res, next) => {
+  if (!eagleToken.value || now() >= eagleToken.expiry) {
+    console.log("Eagle token missing/expired — refreshing...");
+    await getEagleToken();
   }
-
   next();
 };
 
-// GraphQL proxy route
-app.post("/api/graphql", tokenMiddleware, async (req, res) => {
+// ==========================
+// DOMAIN API TOKEN HANDLER
+// ==========================
+let domainToken = { value: null, expiry: null };
+
+const getDomainToken = async () => {
+  const body = new URLSearchParams({
+    grant_type: "client_credentials",
+    client_id: process.env.DOMAIN_CLIENT_ID,
+    client_secret: process.env.DOMAIN_CLIENT_SECRET,
+    scope: "api_listings_read api_agencies_read",
+  });
+
+  const { data } = await axios.post(
+    "https://auth.domain.com.au/v1/connect/token",
+    body,
+    { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
+  );
+
+  domainToken.value = data.access_token;
+  domainToken.expiry = Date.now() + data.expires_in * 900; // 90% lifetime
+  console.log("✅ Domain token refreshed.");
+};
+
+const withDomainToken = async (req, res, next) => {
+  if (!domainToken.value || Date.now() >= domainToken.expiry) {
+    console.log("Domain token missing/expired — refreshing...");
+    await getDomainToken();
+  }
+  next();
+};
+
+// ==========================
+// GRAPHQL PROXIES
+// ==========================
+const graphqlProxy = async (res, url, token, body) => {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+  };
+  const { data } = await axios.post(url, body, { headers });
+  return data;
+};
+
+// Eagle GraphQL Proxy
+app.post("/api/graphql", withEagleToken, async (req, res) => {
   try {
-    const response = await axios.post(
+    const data = await graphqlProxy(
+      res,
       `${process.env.EAGLE_API_BASE_URL}/api/v3/graphql`,
-      req.body,
-      {
-        headers: {
-          Authorization: `Bearer ${sessionToken}`,
-          "Content-Type": "application/json",
-        },
-      }
+      eagleToken.value,
+      req.body
     );
-    res.status(200).json(response.data);
+    res.json(data);
   } catch (error) {
-    console.log(error);
-    console.error("Error in GraphQL request:", error.message);
-    res.status(500).json({
-      error: "GraphQL request failed",
-      details: error.message,
-    });
+    handleError(res, "Eagle GraphQL request failed", error);
   }
 });
 
-// Root
-app.get("/", (req, res) => {
-  res.send(`Hello from Stalwart RealEstate!`);
+// Domain GraphQL Proxy
+app.post("/api/domain-graphql", withDomainToken, async (req, res) => {
+  try {
+    const data = await graphqlProxy(
+      res,
+      "https://api.domain.com.au/v1/graphql",
+      domainToken.value,
+      req.body
+    );
+    res.json(data);
+  } catch (error) {
+    handleError(res, "Domain GraphQL request failed", error);
+  }
 });
 
-// Debug token route
+// ==========================
+// ROOT + DEBUG
+// ==========================
+app.get("/", (_, res) => res.send("Hello from Stalwart RealEstate!"));
+
 app.get("/api/token", async (req, res) => {
-  if (!sessionToken || Math.floor(Date.now() / 1000) >= tokenExpiry) {
-    await getSessionToken();
-  }
+  if (!eagleToken.value || now() >= eagleToken.expiry) await getEagleToken();
   res.json({
-    token: sessionToken,
-    expiresAt: tokenExpiry,
-    currentTime: Math.floor(Date.now() / 1000),
-    expiresIn: tokenExpiry ? tokenExpiry - Math.floor(Date.now() / 1000) : null,
+    token: eagleToken.value,
+    expiresAt: eagleToken.expiry,
+    currentTime: now(),
+    expiresIn: eagleToken.expiry ? eagleToken.expiry - now() : null,
   });
 });
 
-// Routes
+// ==========================
+// ROUTES
+// ==========================
 app.use("/api/auth", authRoutes);
 
-// ---------------------------
-// 🔹 PROPERTIES FILTER ENDPOINT
-// ---------------------------
-app.post("/api/properties", tokenMiddleware, async (req, res) => {
-  try {
-    const { status = "Active", limit = 10 } = req.body;
-
-    // Minimal working GraphQL query with only valid fields
-    const query = `
-      query GetProperties($first: Int, $status: [PropertyStatusEnum!]) {
-        properties(first: $first, status: $status) {
-          totalCount
-          nodes {
-            id
-            headline
-            description
-            status
-            address {
-              formattedAddress
-            }
-          }
-        }
-      }
-    `;
-
-    const variables = {
-      first: limit,
-      status: [status],
-    };
-
-    // Call Eagle API
-    const response = await axios.post(
-      `${process.env.EAGLE_API_BASE_URL}/api/v3/graphql`,
-      { query, variables },
-      {
-        headers: {
-          Authorization: `Bearer ${sessionToken}`,
-          "Content-Type": "application/json",
-        },
-      }
-    );
-
-    console.log("Eagle API Response:", JSON.stringify(response.data, null, 2));
-
-    const properties = response.data?.data?.properties;
-
-    if (!properties) {
-      return res.status(500).json({
-        success: false,
-        error: "No properties found in Eagle API response",
-        rawResponse: response.data,
-      });
-    }
-
-    res.status(200).json(properties);
-  } catch (error) {
-    console.error("Error fetching properties:", error.message);
-    if (error.response) {
-      console.error(
-        "Eagle API error response:",
-        JSON.stringify(error.response.data, null, 2)
-      );
-    }
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
+// ==========================
+// SERVER START
+// ==========================
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
-});
+app.listen(PORT, () =>
+  console.log(`🚀 Server running on http://localhost:${PORT}`)
+);
